@@ -1264,18 +1264,18 @@ class ETASSimulation:
                 simulation_domain_properties=domain_properties,
             )
 
+            continuation.query(
+                "time>=@self.forecast_start_date and "
+                "time<=@self.forecast_end_date and "
+                "magnitude>=@m_threshold-@self.inversion_params.delta_m/2",
+                inplace=True,
+            )
             continuation["catalog_id"] = sim_id
             simulation_chunks.append(continuation)
 
             if sim_id % chunksize == 0 or sim_id == n_simulations - 1:
                 simulations = pd.concat(
                     simulation_chunks, ignore_index=False)
-                simulations.query(
-                    "time>=@self.forecast_start_date and "
-                    "time<=@self.forecast_end_date and "
-                    "magnitude>=@m_threshold-@self.inversion_params.delta_m/2",
-                    inplace=True,
-                )
                 if self.inversion_params.delta_m > 0:
                     simulations.magnitude = bin_to_precision(
                         simulations.magnitude, self.inversion_params.delta_m
