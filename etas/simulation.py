@@ -87,22 +87,30 @@ def _initialize_simulation_worker(context):
     _simulation_worker_context = context
 
 
-def _postprocess_simulation_chunk(
-    simulations,
+def _filter_continuation(
+    continuation,
     forecast_start_date,
     forecast_end_date,
     m_threshold,
     delta_m,
-    polygon,
-    filter_polygon,
-    cols,
 ):
-    simulations.query(
+    """Keep only reportable rows before accumulating the continuation."""
+    continuation.query(
         "time>=@forecast_start_date and "
         "time<=@forecast_end_date and "
         "magnitude>=@m_threshold-@delta_m/2",
         inplace=True,
     )
+    return continuation
+
+
+def _postprocess_simulation_chunk(
+    simulations,
+    delta_m,
+    polygon,
+    filter_polygon,
+    cols,
+):
     if delta_m > 0:
         simulations.magnitude = bin_to_precision(simulations.magnitude,
                                                  delta_m)
@@ -161,6 +169,13 @@ def _simulate_catalog_chunk(task):
             ],
             rng=rng,
         )
+        _filter_continuation(
+            continuation,
+            args["forecast_start_date"],
+            args["forecast_end_date"],
+            args["m_threshold"],
+            args["delta_m"],
+        )
         continuation["catalog_id"] = sim_id
         simulation_chunks.append(continuation)
 
@@ -168,9 +183,6 @@ def _simulate_catalog_chunk(task):
 
     chunk = _postprocess_simulation_chunk(
         simulations,
-        args["forecast_start_date"],
-        args["forecast_end_date"],
-        args["m_threshold"],
         args["delta_m"],
         args["polygon"],
         args["filter_polygon"],
@@ -1557,11 +1569,12 @@ class ETASSimulation:
                 rng=rng,
             )
 
-            continuation.query(
-                "time>=@self.forecast_start_date and "
-                "time<=@self.forecast_end_date and "
-                "magnitude>=@m_threshold-@self.inversion_params.delta_m/2",
-                inplace=True,
+            _filter_continuation(
+                continuation,
+                self.forecast_start_date,
+                self.forecast_end_date,
+                m_threshold,
+                self.inversion_params.delta_m,
             )
             continuation["catalog_id"] = sim_id
             simulation_chunks.append(continuation)
@@ -1578,9 +1591,6 @@ class ETASSimulation:
 
                 yield _postprocess_simulation_chunk(
                     simulations,
-                    self.forecast_start_date,
-                    self.forecast_end_date,
-                    m_threshold,
                     self.inversion_params.delta_m,
                     self.polygon,
                     filter_polygon,
