@@ -15,6 +15,7 @@ import decimal
 import logging
 import os
 import pprint
+from collections import deque
 from concurrent.futures import ProcessPoolExecutor
 
 import geopandas as gpd
@@ -33,15 +34,8 @@ from etas.mc_b_est import simulate_magnitudes, simulate_magnitudes_from_zone
 
 logger = logging.getLogger(__name__)
 
-
-def _rng_from_seed(seed=None):
-    return np.random.default_rng(seed)
-
-
-def _rng_for_catalog(seed, catalog_id):
-    if seed is None:
-        return _rng_from_seed()
-    return _rng_from_seed(np.random.SeedSequence([seed, int(catalog_id)]))
+_DEFAULT_TASKSIZE = 100
+_simulation_worker_context = None
 
 
 def _simulation_chunk_ranges(i_start, n_simulations, chunksize):
@@ -50,6 +44,47 @@ def _simulation_chunk_ranges(i_start, n_simulations, chunksize):
         if sim_id % chunksize == 0 or sim_id == n_simulations - 1:
             yield int(chunk_start), int(sim_id) + 1
             chunk_start = int(sim_id) + 1
+
+
+def _simulation_task_ranges(i_start, n_simulations, chunksize, tasksize):
+    """Split output chunks into smaller tasks without crossing boundaries."""
+    if not isinstance(tasksize, int):
+        raise TypeError("tasksize must be an integer")
+    if tasksize <= 0:
+        raise ValueError("tasksize must be greater than zero")
+
+    for chunk_start, chunk_stop in _simulation_chunk_ranges(
+            i_start, n_simulations, chunksize):
+        task_start = chunk_start
+        while task_start < chunk_stop:
+            task_stop = min(task_start + tasksize, chunk_stop)
+            yield int(task_start), int(task_stop), int(chunk_stop)
+            task_start = task_stop
+
+
+def _bounded_ordered_map(executor, function, iterable, max_pending):
+    """Submit a bounded number of tasks and yield results in input order."""
+    items = iter(iterable)
+    pending = deque()
+
+    for _ in range(max_pending):
+        try:
+            pending.append(executor.submit(function, next(items)))
+        except StopIteration:
+            break
+
+    while pending:
+        yield pending.popleft().result()
+        try:
+            pending.append(executor.submit(function, next(items)))
+        except StopIteration:
+            pass
+
+
+def _initialize_simulation_worker(context):
+    """Install immutable simulation data once in each worker process."""
+    global _simulation_worker_context
+    _simulation_worker_context = context
 
 
 def _postprocess_simulation_chunk(
@@ -85,9 +120,14 @@ def _postprocess_simulation_chunk(
     return simulations[cols]
 
 
-def _simulate_catalog_chunk(args):
+def _simulate_catalog_chunk(task):
+    if _simulation_worker_context is None:
+        raise RuntimeError("simulation worker has not been initialized")
+
+    sim_start, sim_stop, chunk_stop = task
+    args = _simulation_worker_context
     simulation_chunks = []
-    for sim_id in np.arange(args["sim_start"], args["sim_stop"]):
+    for sim_id in np.arange(sim_start, sim_stop):
         rng = _rng_for_catalog(args["seed"], sim_id)
         continuation = simulate_catalog_continuation(
             args["catalog"],
@@ -116,13 +156,16 @@ def _simulate_catalog_chunk(args):
             induced_bsla=args["induced_bsla"],
             induced_bslo=args["induced_bslo"],
             n_induced=args["n_induced"],
-            simulation_domain_properties=args["simulation_domain_properties"],
+            simulation_domain_properties=args[
+                "simulation_domain_properties"
+            ],
             rng=rng,
         )
         continuation["catalog_id"] = sim_id
         simulation_chunks.append(continuation)
 
     simulations = pd.concat(simulation_chunks, ignore_index=False)
+
     chunk = _postprocess_simulation_chunk(
         simulations,
         args["forecast_start_date"],
@@ -133,7 +176,19 @@ def _simulate_catalog_chunk(args):
         args["filter_polygon"],
         args["cols"],
     )
-    return args["sim_start"], args["sim_stop"], chunk
+    return sim_start, sim_stop, chunk_stop, chunk
+
+
+def _rng_from_seed(seed=None):
+    return np.random.default_rng(seed)
+
+
+def _rng_for_catalog(seed, catalog_id):
+    if seed is None:
+        return _rng_from_seed()
+    return _rng_from_seed(np.random.SeedSequence([seed, int(catalog_id)]))
+
+
 def bin_to_precision(x: np.ndarray | list, delta_x: float = 0.1) -> np.ndarray:
     """
     Rounds a float number x to a given precision. If precision not given,
@@ -502,11 +557,12 @@ def generate_background_events(
     grid=False,
     mfd_zones=None,
     zones_from_latlon=None,
-    rng=None,
     simulation_domain_properties=None,
+    rng=None,
 ):
     if rng is None:
         rng = _rng_from_seed()
+
     theta = parameter_dict2array(parameters)
     theta_without_mu = theta[2:]
 
@@ -915,8 +971,8 @@ def generate_catalog(
         background_lons=background_lons,
         background_probs=background_probs,
         gaussian_scale=gaussian_scale,
-        rng=rng,
         simulation_domain_properties=domain_properties,
+        rng=rng,
     )
 
     theta = parameter_dict2array(parameters)
@@ -1010,8 +1066,8 @@ def simulate_catalog_continuation(
     induced_bsla=None,
     induced_bslo=None,
     n_induced=None,
-    rng=None,
     simulation_domain_properties=None,
+    rng=None,
 ):
     """
     auxiliary_catalog : pd.DataFrame
@@ -1107,8 +1163,8 @@ def simulate_catalog_continuation(
         grid=bg_grid,
         mfd_zones=mfd_zones,
         zones_from_latlon=zones_from_latlon,
-        rng=rng,
         simulation_domain_properties=domain_properties,
+        rng=rng,
     )
     background["evt_id"] = ""
     background["xi_plus_1"] = 1
@@ -1134,8 +1190,8 @@ def simulate_catalog_continuation(
             bsla=induced_bsla,
             bslo=induced_bslo,
             grid=True,
-            rng=rng,
             simulation_domain_properties=domain_properties,
+            rng=rng,
         )
         induced["is_background"] = "induced"
         induced["evt_id"] = ""
@@ -1353,7 +1409,9 @@ class ETASSimulation:
             info_cols: list = ["is_background"],
             i_start: int = 0,
             workers: int = None,
-            seed: int = None):
+            tasksize: int = None,
+            seed: int = None,
+    ):
         start = dt.datetime.now()
         logger.debug("induced info: {}".format(self.induced))
 
@@ -1373,63 +1431,89 @@ class ETASSimulation:
         domain_properties = prepare_simulation_domain_properties(
             self.polygon, self.forecast_start_date, self.forecast_end_date)
 
-        if workers is not None and workers > 1:
-            worker_args = []
-            for sim_start, sim_stop in _simulation_chunk_ranges(
-                    i_start, n_simulations, chunksize):
-                worker_args.append({
-                    "sim_start": sim_start,
-                    "sim_stop": sim_stop,
-                    "catalog": self.catalog,
-                    "auxiliary_start": self.inversion_params.auxiliary_start,
-                    "forecast_start_date": self.forecast_start_date,
-                    "forecast_end_date": self.forecast_end_date,
-                    "polygon": self.polygon,
-                    "parameters": self.inversion_params.theta,
-                    "mc": (
-                        self.inversion_params.m_ref
-                        - self.inversion_params.delta_m / 2
-                    ),
-                    "m_max": (
-                        self.m_max + self.inversion_params.delta_m / 2
-                        if self.m_max is not None
-                        else None
-                    ),
-                    "beta_main": self.inversion_params.beta,
-                    "background_lats": self.background_lats,
-                    "background_lons": self.background_lons,
-                    "background_probs": self.background_probs,
-                    "bg_grid": self.bg_grid,
-                    "bsla": self.bsla,
-                    "bslo": self.bslo,
-                    "gaussian_scale": self.gaussian_scale,
-                    "filter_polygon": filter_polygon,
-                    "approx_times": self.approx_times,
-                    "mfd_zones": self.mfd_zones,
-                    "zones_from_latlon": self.zones_from_latlon,
-                    "induced_lats": self.induced_lats,
-                    "induced_lons": self.induced_lons,
-                    "induced_term": self.induced_term,
-                    "induced_bsla": self.induced_bsla,
-                    "induced_bslo": self.induced_bslo,
-                    "n_induced": self.n_induced,
-                    "m_threshold": m_threshold,
-                    "delta_m": self.inversion_params.delta_m,
-                    "cols": cols,
-                    "simulation_domain_properties": domain_properties,
-                    "seed": seed,
-                })
+        if workers is not None and not isinstance(workers, int):
+            raise TypeError("workers must be an integer or None")
 
-            with ProcessPoolExecutor(max_workers=workers) as executor:
-                for sim_start, sim_stop, chunk in executor.map(
-                        _simulate_catalog_chunk, worker_args):
+        use_process_pool = workers is not None and workers > 0
+        if not use_process_pool and tasksize not in (None, 0):
+            self.logger.warning(
+                "tasksize is ignored when workers is None or non-positive")
+
+        if use_process_pool:
+            if tasksize in (None, 0):
+                tasksize = _DEFAULT_TASKSIZE
+
+            worker_context = {
+                "catalog": self.catalog,
+                "auxiliary_start": self.inversion_params.auxiliary_start,
+                "forecast_start_date": self.forecast_start_date,
+                "forecast_end_date": self.forecast_end_date,
+                "polygon": self.polygon,
+                "parameters": self.inversion_params.theta,
+                "mc": (
+                    self.inversion_params.m_ref
+                    - self.inversion_params.delta_m / 2
+                ),
+                "m_max": (
+                    self.m_max + self.inversion_params.delta_m / 2
+                    if self.m_max is not None
+                    else None
+                ),
+                "beta_main": self.inversion_params.beta,
+                "background_lats": self.background_lats,
+                "background_lons": self.background_lons,
+                "background_probs": self.background_probs,
+                "bg_grid": self.bg_grid,
+                "bsla": self.bsla,
+                "bslo": self.bslo,
+                "gaussian_scale": self.gaussian_scale,
+                "filter_polygon": filter_polygon,
+                "approx_times": self.approx_times,
+                "mfd_zones": self.mfd_zones,
+                "zones_from_latlon": self.zones_from_latlon,
+                "induced_lats": self.induced_lats,
+                "induced_lons": self.induced_lons,
+                "induced_term": self.induced_term,
+                "induced_bsla": self.induced_bsla,
+                "induced_bslo": self.induced_bslo,
+                "n_induced": self.n_induced,
+                "simulation_domain_properties": domain_properties,
+                "m_threshold": m_threshold,
+                "delta_m": self.inversion_params.delta_m,
+                "cols": cols,
+                "seed": seed,
+            }
+            tasks = _simulation_task_ranges(
+                i_start, n_simulations, chunksize, tasksize)
+            max_pending = 4 * workers
+            output_parts = []
+
+            with ProcessPoolExecutor(
+                    max_workers=workers,
+                    initializer=_initialize_simulation_worker,
+                    initargs=(worker_context,)) as executor:
+                results = _bounded_ordered_map(
+                    executor,
+                    _simulate_catalog_chunk,
+                    tasks,
+                    max_pending,
+                )
+                for sim_start, sim_stop, chunk_stop, chunk in results:
+                    output_parts.append(chunk)
+                    if sim_stop != chunk_stop:
+                        continue
+
                     self.logger.debug(
-                        "storing simulations up to {}".format(sim_stop - 1))
+                        "storing simulations up to {}".format(chunk_stop - 1))
                     self.logger.debug(
                         f"took {dt.datetime.now() - start} to simulate "
-                        f"{sim_stop} catalogs."
+                        f"{chunk_stop} catalogs."
                     )
-                    yield chunk
+                    if len(output_parts) == 1:
+                        yield output_parts[0]
+                    else:
+                        yield pd.concat(output_parts, ignore_index=False)
+                    output_parts = []
 
             self.logger.info("DONE simulating!")
             return
@@ -1469,8 +1553,8 @@ class ETASSimulation:
                 induced_bsla=self.induced_bsla,
                 induced_bslo=self.induced_bslo,
                 n_induced=self.n_induced,
-                rng=rng,
                 simulation_domain_properties=domain_properties,
+                rng=rng,
             )
 
             continuation["catalog_id"] = sim_id
@@ -1511,6 +1595,7 @@ class ETASSimulation:
         info_cols: list = [],
         i_start: int = 0,
         workers: int = None,
+        tasksize: int = None,
         seed: int = None,
     ) -> None:
         i_end = i_start + n_simulations
@@ -1528,6 +1613,7 @@ class ETASSimulation:
                 info_cols,
                 i_start=i_start,
                 workers=workers,
+                tasksize=tasksize,
                 seed=seed,
             )
 
@@ -1576,6 +1662,7 @@ class ETASSimulation:
                     info_cols,
                     i_start=i_next,
                     workers=workers,
+                    tasksize=tasksize,
                     seed=seed,
                 )
 
@@ -1592,6 +1679,7 @@ class ETASSimulation:
         chunksize: int = 100,
         info_cols: list = [],
         workers: int = None,
+        tasksize: int = None,
         seed: int = None,
     ) -> ForecastCatalog:
         store = pd.DataFrame()
@@ -1603,6 +1691,7 @@ class ETASSimulation:
             chunksize,
             info_cols,
             workers=workers,
+            tasksize=tasksize,
             seed=seed,
         ):
             store = pd.concat([store, chunk], ignore_index=False)
