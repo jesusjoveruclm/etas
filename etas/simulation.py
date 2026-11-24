@@ -1557,6 +1557,12 @@ class ETASSimulation:
                 rng=rng,
             )
 
+            continuation.query(
+                "time>=@self.forecast_start_date and "
+                "time<=@self.forecast_end_date and "
+                "magnitude>=@m_threshold-@self.inversion_params.delta_m/2",
+                inplace=True,
+            )
             continuation["catalog_id"] = sim_id
             simulation_chunks.append(continuation)
 
